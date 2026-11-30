@@ -1,3 +1,4 @@
+use super::widgets;
 use crate::{
     app::{
         destinations::{DestinationSelection, Destinations},
@@ -48,46 +49,51 @@ fn scope(ui: &mut Ui, value: &mut ProfileScope) {
         });
 }
 fn profile(ui: &mut Ui, p: &mut TaskProfile, s: &Settings) {
-    for t in CaptureTask::ALL {
-        if t == CaptureTask::SaveFinal {
-            continue;
-        }
-        let mut checked = if t == CaptureTask::BeforeUploadReview {
-            p.before_upload_review
-        } else {
-            p.capture.contains(&t)
-        };
-        if ui.checkbox(&mut checked, t.label()).changed() {
-            if t == CaptureTask::BeforeUploadReview {
-                p.before_upload_review = checked;
-                p.capture.remove(&t);
-            } else if checked {
-                p.capture.insert(t);
+    widgets::hint(ui, "After capture");
+    ui.horizontal_wrapped(|ui| {
+        for t in CaptureTask::ALL {
+            if t == CaptureTask::SaveFinal {
+                continue;
+            }
+            let mut checked = if t == CaptureTask::BeforeUploadReview {
+                p.before_upload_review
             } else {
-                p.capture.remove(&t);
+                p.capture.contains(&t)
+            };
+            if ui.checkbox(&mut checked, t.label()).changed() {
+                if t == CaptureTask::BeforeUploadReview {
+                    p.before_upload_review = checked;
+                    p.capture.remove(&t);
+                } else if checked {
+                    p.capture.insert(t);
+                } else {
+                    p.capture.remove(&t);
+                }
             }
         }
-    }
-    ui.label("After confirmed upload");
-    for t in UploadTask::ALL {
-        let mut checked = p.after_upload.contains(&t);
-        if ui.checkbox(&mut checked, t.label()).changed() {
-            if checked {
-                p.after_upload.insert(t);
-            } else {
-                p.after_upload.remove(&t);
+    });
+    widgets::hint(ui, "After upload");
+    ui.horizontal_wrapped(|ui| {
+        for t in UploadTask::ALL {
+            let mut checked = p.after_upload.contains(&t);
+            if ui.checkbox(&mut checked, t.label()).changed() {
+                if checked {
+                    p.after_upload.insert(t);
+                } else {
+                    p.after_upload.remove(&t);
+                }
             }
         }
-    }
-    ui.label("Upload destination (choosing a target does not enable upload)");
-    destination(ui, &mut p.destination, &s.destinations);
-    scope(ui, &mut p.scope);
-    ui.label("Quick choice / review -> final output -> save -> local actions -> before-upload review -> upload -> link actions. Video cannot Copy image or Pin. File/path actions require a durable save.");
+    });
+    ui.horizontal_wrapped(|ui| {
+        destination(ui, &mut p.destination, &s.destinations);
+        scope(ui, &mut p.scope);
+    });
 }
 /// The Tasks section: the after-capture and after-upload switches (formerly tray
 /// submenus, same `SetTaskProfiles` command), destination, scope and overrides.
 pub fn draw(ui: &mut Ui, s: &Settings) -> Vec<AppCommand> {
-    use super::{tokens, widgets};
+    use super::tokens;
     let mut tasks = s.tasks.clone();
     let mut archive = s.archive.clone();
     widgets::setting_group(
@@ -165,30 +171,31 @@ pub fn draw(ui: &mut Ui, s: &Settings) -> Vec<AppCommand> {
         "Per-shortcut tasks",
         Some("A shortcut can run its own tasks instead of the ones above."),
         |ui| {
-            widgets::card_block(ui, |ui| {
-                for &action in ShortcutAction::all()
-                    .iter()
-                    .filter(|a| a.supports_task_profile())
-                {
-                    ui.push_id(action, |ui| {
-                        ui.collapsing(action.label(), |ui| {
-                            let mut custom = tasks.overrides.contains_key(&action);
-                            if ui.checkbox(&mut custom, "Use its own tasks").changed() {
-                                if custom {
-                                    tasks.overrides.insert(action, tasks.global.clone());
-                                } else {
-                                    tasks.overrides.remove(&action);
-                                }
-                            }
-                            if let Some(p) = tasks.overrides.get_mut(&action) {
-                                profile(ui, p, s);
+            for &action in ShortcutAction::all()
+                .iter()
+                .filter(|a| a.supports_task_profile())
+            {
+                ui.push_id(action, |ui| {
+                    let mut custom = tasks.overrides.contains_key(&action);
+                    let note = if custom {
+                        "Own tasks"
+                    } else {
+                        "Uses the tasks above"
+                    };
+                    widgets::setting_row(ui, action.label(), Some(note), |ui| {
+                        if widgets::toggle_switch(ui, &mut custom, "Use its own tasks").changed() {
+                            if custom {
+                                tasks.overrides.insert(action, tasks.global.clone());
                             } else {
-                                widgets::hint(ui, "Uses the tasks above");
+                                tasks.overrides.remove(&action);
                             }
-                        });
+                        }
                     });
-                }
-            });
+                    if let Some(p) = tasks.overrides.get_mut(&action) {
+                        widgets::card_block(ui, |ui| profile(ui, p, s));
+                    }
+                });
+            }
         },
     );
     if tasks != s.tasks || archive != s.archive {
