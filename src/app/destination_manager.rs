@@ -556,6 +556,18 @@ impl DestinationManager {
         }
         let mut candidate = self.settings.clone();
         candidate.destinations = edit.destinations;
+        // Tasks aimed at a removed connection fall back to the default one,
+        // instead of blocking the removal.
+        let destinations = &candidate.destinations;
+        for profile in std::iter::once(&mut candidate.tasks.global)
+            .chain(candidate.tasks.overrides.values_mut())
+        {
+            if let DestinationSelection::Specific(id) = profile.destination
+                && destinations.get(id).is_none()
+            {
+                profile.destination = DestinationSelection::Inherit;
+            }
+        }
         candidate.revision = candidate
             .revision
             .checked_add(1)

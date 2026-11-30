@@ -271,6 +271,9 @@ impl SettingsPane {
         let bindings = self
             .shortcuts
             .get_or_insert_with(|| settings.shortcuts.effective());
+        // Every change applies at once, as in ShareX: no separate save step.
+        let before = bindings.clone();
+        let mut reset_any = false;
         widgets::setting_group(
             ui,
             "Shortcuts",
@@ -278,6 +281,39 @@ impl SettingsPane {
                 "Press a shortcut anywhere in Windows to run its action. Editor, ruler and sampler keys work inside those tools.",
             ),
             |ui| {
+                // Actions first: the default list is long.
+                widgets::card_block(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        let can_add = bindings.iter().any(|binding| binding.chord.is_none());
+                        let add = ui
+                            .add_enabled_ui(can_add && adding.is_none(), |ui| {
+                                widgets::toggle_button(ui, false, Some(Icon::Plus), "Add shortcut")
+                                    .clicked()
+                            })
+                            .inner;
+                        if add
+                            && let Some(action) = bindings
+                                .iter()
+                                .find(|binding| binding.chord.is_none())
+                                .map(|binding| binding.action)
+                        {
+                            adding = Some(NewShortcut {
+                                action,
+                                chord: None,
+                            });
+                        }
+                        if widgets::ghost_button(ui, None, "Reset all").clicked() {
+                            commands.push(AppCommand::ResetShortcuts {
+                                actions: None,
+                                revision: settings.revision,
+                            });
+                            clear_draft = true;
+                            reset_any = true;
+                            adding = None;
+                            recording = None;
+                        }
+                    })
+                });
                 if let Some(mut draft) = adding.take() {
                     let choices: Vec<_> = bindings
                         .iter()
@@ -369,7 +405,7 @@ impl SettingsPane {
                     .collect();
                 if shown.is_empty() {
                     widgets::card_block(ui, |ui| {
-                        widgets::hint(ui, "No shortcuts yet. Add one below.");
+                        widgets::hint(ui, "No shortcuts yet. Add one above.");
                     });
                 }
                 for index in shown {
@@ -473,6 +509,7 @@ impl SettingsPane {
                             })
                         };
                         if reset {
+                            reset_any = true;
                             commands.push(AppCommand::ResetShortcuts {
                                 actions: Some(vec![action]),
                                 revision: settings.revision,
@@ -492,55 +529,14 @@ impl SettingsPane {
                         }
                     });
                 }
-                widgets::card_footer(ui, |ui| {
-                    let narrow = ui.available_width() < tokens::STACK_BELOW;
-                    let can_add = bindings.iter().any(|binding| binding.chord.is_none());
-                    let add = ui
-                        .add_enabled_ui(can_add && adding.is_none(), |ui| {
-                            widgets::toggle_button(ui, false, Some(Icon::Plus), "Add shortcut")
-                                .clicked()
-                        })
-                        .inner;
-                    if add
-                        && let Some(action) = bindings
-                            .iter()
-                            .find(|binding| binding.chord.is_none())
-                            .map(|binding| binding.action)
-                    {
-                        adding = Some(NewShortcut {
-                            action,
-                            chord: None,
-                        });
-                    }
-                    if widgets::ghost_button(ui, None, "Reset all").clicked() {
-                        commands.push(AppCommand::ResetShortcuts {
-                            actions: None,
-                            revision: settings.revision,
-                        });
-                        clear_draft = true;
-                        adding = None;
-                        recording = None;
-                    }
-                    let mut save = |ui: &mut Ui| {
-                        if widgets::primary_button(ui, None, "Save shortcuts").clicked() {
-                            commands.push(AppCommand::ApplyShortcuts {
-                                bindings: bindings.clone(),
-                                revision: settings.revision,
-                            });
-                        }
-                    };
-                    // Narrow: Save wraps inline; wide: hint and Save sit at the right end.
-                    if narrow {
-                        save(ui);
-                    } else {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            save(ui);
-                            widgets::hint(ui, "Changes apply when you save");
-                        });
-                    }
-                });
             },
         );
+        if !reset_any && *bindings != before {
+            commands.push(AppCommand::ApplyShortcuts {
+                bindings: bindings.clone(),
+                revision: settings.revision,
+            });
+        }
         if clear_draft {
             self.shortcuts = None;
         }
@@ -613,6 +609,7 @@ impl SettingsPane {
             return;
         }
         let mut edit = None;
+        let mut remove = None;
         widgets::setting_group(ui, title, Some(description), |ui| {
             if let Some(error) = &self.error {
                 widgets::card_block(ui, |ui| {
@@ -674,17 +671,44 @@ impl SettingsPane {
                                     revision: settings.revision,
                                 });
                             }
+                            if widgets::ghost_button(ui, None, "Remove")
+                                .on_hover_text(format!("Remove {}", d.name))
+                                .clicked()
+                            {
+                                remove = Some(d.id);
+                            }
                         },
                     );
                 });
             }
+            if let Some(id) = remove {
+                self.remove = Some(id);
+                self.error = None;
+            }
             if let Some(id) = self.remove {
+                // Removing the default hands it to the next connection.
+                let next_default = (settings.destinations.default_id() == Some(id))
+                    .then(|| settings.destinations.iter().find(|d| d.id != id))
+                    .flatten();
+                let name = settings
+                    .destinations
+                    .get(id)
+                    .map_or("this connection", |d| d.name.as_str());
+                let mut question = format!("Remove {name}?");
+                if let Some(next) = next_default {
+                    question.push_str(&format!(" {} becomes the default.", next.name));
+                }
+                question.push_str(" Unfinished uploads or workflows can prevent removal.");
                 widgets::card_block(ui, |ui| {
-                    ui.label("Remove this connection? Unfinished uploads or workflows can prevent removal. Choose another default first when needed.");
+                    ui.label(question);
                     ui.horizontal_wrapped(|ui| {
                         if widgets::toggle_button(ui, false, None, "Remove").clicked() {
                             let mut destinations = settings.destinations.clone();
-                            match destinations.remove(id, None, &Default::default()) {
+                            match destinations.remove(
+                                id,
+                                next_default.map(|d| d.id),
+                                &Default::default(),
+                            ) {
                                 Ok(_) => {
                                     commands.push(AppCommand::ApplyDestinations {
                                         edit: DestinationEdit {

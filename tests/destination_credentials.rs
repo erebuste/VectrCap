@@ -689,6 +689,33 @@ fn removal_requires_explicit_default_and_configured_reference_repair() {
     assert_eq!(m.settings().destinations.default_id(), Some(b));
 }
 #[test]
+fn removing_a_connection_sends_its_tasks_to_the_default() {
+    let f = Management::new();
+    let mut m = f.manager();
+    let a = f.add(&mut m, "one");
+    let b = f.add(&mut m, "two");
+    let mut tasks = m.settings().tasks.clone();
+    tasks.global.destination = DestinationSelection::Specific(a);
+    m.set_task_profiles(tasks, m.settings().archive.clone())
+        .unwrap();
+    let mut d = m.settings().destinations.clone();
+    let next = (d.default_id() == Some(a)).then_some(b);
+    d.remove(a, next, &HashSet::new()).unwrap();
+    m.apply(
+        DestinationEdit {
+            destinations: d,
+            tokens: vec![],
+        },
+        m.settings().revision,
+    )
+    .unwrap();
+    assert!(m.settings().destinations.get(a).is_none());
+    assert_eq!(
+        m.settings().tasks.global.destination,
+        DestinationSelection::Inherit
+    );
+}
+#[test]
 fn restart_cleanup_before_and_after_commit_never_deletes_working_token() {
     for after in [false, true] {
         let f = Management::new();
