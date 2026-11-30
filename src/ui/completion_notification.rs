@@ -14,16 +14,16 @@ use std::{
     time::{Duration, Instant},
 };
 
-const PICTURE_W: f32 = 196.0;
-const PICTURE_H: f32 = 112.0;
+/// ShareX default toast size; the toast takes the picture's own shape inside it.
+const PICTURE_W: f32 = 400.0;
+const PICTURE_H: f32 = 300.0;
 const CAPTION_H: f32 = 18.0;
-const PAD: f32 = 8.0;
-const GAP: f32 = 8.0;
+/// ShareX: a thin border and nothing else around the picture.
+const BORDER: f32 = 1.0;
+const BORDER_COLOR: Color32 = Color32::from_gray(80);
 const FADE_IN: Duration = Duration::from_millis(200);
 /// ShareX: the toast fades out over its last second.
 const FADE_OUT: Duration = Duration::from_secs(1);
-/// How far a new toast slides in from the screen edge.
-const SLIDE: f32 = 24.0;
 /// Same inset Windows uses between a native toast and the work-area corner.
 const CORNER_MARGIN: f32 = 16.0;
 
@@ -83,7 +83,7 @@ pub fn draw(
     view: &DesktopView,
     shown: &mut HashMap<NoticeId, Instant>,
 ) -> Vec<AppCommand> {
-    paint(ui, view, shown, None)
+    paint(ui, view, shown, None).0
 }
 
 pub fn draw_with_thumbs(
@@ -93,7 +93,12 @@ pub fn draw_with_thumbs(
     thumbs: &mut NoticeThumbs,
 ) -> Vec<AppCommand> {
     thumbs.sync(ui.ctx(), view);
-    paint(ui, view, shown, Some(thumbs))
+    let (commands, opacity) = paint(ui, view, shown, Some(thumbs));
+    crate::platform::windows::recording_events::set_window_opacity(
+        TITLE,
+        (opacity * 255.0).round() as u8,
+    );
+    commands
 }
 
 fn paint(
@@ -101,15 +106,16 @@ fn paint(
     view: &DesktopView,
     shown: &mut HashMap<NoticeId, Instant>,
     thumbs: Option<&NoticeThumbs>,
-) -> Vec<AppCommand> {
+) -> (Vec<AppCommand>, f32) {
     let now = Instant::now();
     shown.retain(|id, _| {
         view.notifications_enabled && view.notices.iter().any(|notice| notice.view.id() == *id)
     });
     if !view.notifications_enabled {
-        return vec![];
+        return (vec![], 0.0);
     }
-    for notice in &view.notices {
+    let ready = |notice: &&NoticeDisplay| !thumbs.is_some_and(|t| t.loading(notice));
+    for notice in view.notices.iter().filter(ready) {
         shown.entry(notice.view.id()).or_insert(now);
     }
     let prefs = appearance(view);
@@ -132,94 +138,99 @@ fn paint(
         .map(AppCommand::DismissNotice)
         .collect();
     // Newest toast sits nearest the chosen corner.
-    let mut order: Vec<&NoticeDisplay> = view.notices.iter().collect();
+    let mut order: Vec<&NoticeDisplay> = view.notices.iter().filter(ready).collect();
     if prefs.toast_corner.is_top() {
         order.reverse();
     }
-    let outward = if prefs.toast_corner.is_left() {
-        -1.0
+    // The window is opaque (glow has no alpha surface), so the whole window
+    // fades, as ShareX's form does; it follows its most visible toast.
+    let mut opacity: f32 = 0.0;
+    ui.painter()
+        .rect_filled(ui.max_rect(), egui::CornerRadius::ZERO, BORDER_COLOR);
+    let align = if prefs.toast_corner.is_left() {
+        egui::Align::Min
     } else {
-        1.0
+        egui::Align::Max
     };
-    let mut animating = false;
-    ui.spacing_mut().item_spacing.y = GAP;
-    for notice in order {
-        let id = notice.view.id();
-        if expired.contains(&id) {
-            continue;
-        }
-        let age = shown.get(&id).map_or(Duration::ZERO, |start| {
-            now.saturating_duration_since(*start)
+    egui::Frame::new()
+        .inner_margin(egui::Margin::same(BORDER as i8))
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(0.0, BORDER);
+            ui.with_layout(egui::Layout::top_down(align), |ui| {
+                for notice in order {
+                    let id = notice.view.id();
+                    if expired.contains(&id) {
+                        continue;
+                    }
+                    let age = shown.get(&id).map_or(Duration::ZERO, |start| {
+                        now.saturating_duration_since(*start)
+                    });
+                    opacity = opacity.max(toast_opacity(age, ttl));
+                    commands.extend(card(ui, notice, thumbs));
+                }
+            });
         });
-        let opacity = toast_opacity(age, ttl);
-        animating |= opacity < 1.0;
-        let entering = 1.0 - (age.as_secs_f32() / FADE_IN.as_secs_f32()).min(1.0);
-        let slide = entering * entering * SLIDE * outward;
-        commands.extend(card(ui, notice, thumbs, opacity, slide));
-    }
-    if animating {
+    if opacity < 1.0 {
         ui.ctx().request_repaint();
     }
-    commands
+    (commands, opacity)
 }
 
-fn card(
-    ui: &mut Ui,
-    notice: &NoticeDisplay,
-    thumbs: Option<&NoticeThumbs>,
-    opacity: f32,
-    slide: f32,
-) -> Vec<AppCommand> {
+/// ShareX style: just the picture. Text only says what the picture cannot
+/// (a failure, a batch count, or a file without a preview).
+fn card(ui: &mut Ui, notice: &NoticeDisplay, thumbs: Option<&NoticeThumbs>) -> Vec<AppCommand> {
     let action = primary_action(notice);
     // Every card takes clicks: right click closes it, as in ShareX.
-    let (slot, response) = ui.allocate_exact_size(
-        egui::vec2(PICTURE_W + PAD * 2.0, PICTURE_H + CAPTION_H + PAD * 2.0),
-        egui::Sense::click(),
-    );
+    let (picture, response) =
+        ui.allocate_exact_size(card_size(notice, thumbs), egui::Sense::click());
     if response.secondary_clicked() {
         return vec![AppCommand::DismissNotice(notice.view.id())];
     }
-    let tile = slot.translate(egui::vec2(slide, 0.0));
-    let mut painter = ui.painter().clone();
-    painter.set_opacity(opacity);
-    painter.rect(
-        tile,
-        egui::CornerRadius::ZERO,
-        toast_fill(ui),
-        ui.visuals().widgets.noninteractive.bg_stroke,
-        egui::StrokeKind::Inside,
-    );
-    let rect = tile.shrink(PAD);
-    let picture = egui::Rect::from_min_size(rect.min, egui::vec2(PICTURE_W, PICTURE_H));
-    let caption = egui::Rect::from_min_size(
-        egui::pos2(rect.min.x, picture.max.y),
-        egui::vec2(PICTURE_W, CAPTION_H),
-    );
+    let painter = ui.painter();
     let placeholder = if ui.visuals().override_text_color.is_some() {
         ui.visuals().faint_bg_color
     } else {
         Color32::from_rgb(214, 214, 214)
     };
-    painter.rect_filled(picture, egui::CornerRadius::same(4), placeholder);
-    if let Some(job) = preview_job(notice)
-        && let Some(texture) = thumbs.and_then(|thumbs| thumbs.texture(job))
-    {
-        paint_fit(&painter, picture, texture);
+    painter.rect_filled(picture, egui::CornerRadius::ZERO, placeholder);
+    let texture = preview_job(notice).and_then(|job| thumbs.and_then(|thumbs| thumbs.texture(job)));
+    if let Some(texture) = texture {
+        painter.image(
+            texture.id(),
+            picture,
+            egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+            Color32::WHITE,
+        );
     }
     let status = (!notice.view.is_batch())
         .then(|| notice.view.items().first().map(|item| item.status()))
         .flatten();
-    painter.with_clip_rect(caption).text(
-        caption.left_center(),
-        egui::Align2::LEFT_CENTER,
-        caption_text(notice),
-        egui::FontId::proportional(12.0),
-        caption_color(ui, status),
-    );
+    let text = match status {
+        Some(CompletionStatus::Uploaded) if texture.is_some() => String::new(),
+        _ => caption_text(notice),
+    };
+    if !text.is_empty() {
+        let strip = egui::Rect::from_min_max(
+            egui::pos2(picture.min.x, picture.max.y - CAPTION_H),
+            picture.max,
+        );
+        painter.rect_filled(
+            strip,
+            egui::CornerRadius::ZERO,
+            Color32::from_black_alpha(170),
+        );
+        let color = caption_color(status);
+        let mut job =
+            egui::text::LayoutJob::simple_singleline(text, egui::FontId::proportional(12.0), color);
+        job.wrap = egui::text::TextWrapping::truncate_at_width(picture.width() - 8.0);
+        let galley = painter.layout_job(job);
+        let top = strip.center().y - galley.size().y / 2.0;
+        painter.galley(egui::pos2(strip.min.x + 4.0, top), galley, color);
+    }
+    // No tooltip: the window is sized to the cards, so it would be cut off.
     if response.hovered() && action.is_some() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    let response = response.on_hover_text(hover_text(action.as_ref()));
     if response.clicked()
         && let Some(action) = action
     {
@@ -232,20 +243,6 @@ fn card(
         ];
     }
     vec![]
-}
-
-fn paint_fit(painter: &egui::Painter, bounds: egui::Rect, texture: &TextureHandle) {
-    let original = texture.size_vec2();
-    if original.x <= 0.0 || original.y <= 0.0 {
-        return;
-    }
-    let size = original * ((bounds.width() / original.x).min(bounds.height() / original.y));
-    painter.image(
-        texture.id(),
-        egui::Rect::from_center_size(bounds.center(), size),
-        egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
-        Color32::WHITE,
-    );
 }
 
 fn caption_text(notice: &NoticeDisplay) -> String {
@@ -272,30 +269,11 @@ fn caption_text(notice: &NoticeDisplay) -> String {
     }
 }
 
-fn hover_text(action: Option<&RequestedCompletionAction>) -> &'static str {
-    match action {
-        Some(RequestedCompletionAction::OpenLink(_)) => "Open in browser",
-        Some(RequestedCompletionAction::OpenBatchSummary { .. }) => "View all",
-        _ => "Closes on its own",
-    }
-}
-
-fn toast_fill(ui: &Ui) -> Color32 {
-    if ui.visuals().override_text_color.is_some() {
-        ui.visuals().panel_fill
-    } else {
-        Color32::from_rgb(244, 244, 244)
-    }
-}
-
-fn caption_color(ui: &Ui, status: Option<&CompletionStatus>) -> Color32 {
-    if ui.visuals().override_text_color.is_some() {
-        return ui.visuals().text_color();
-    }
+/// Drawn on a dark strip over the picture.
+fn caption_color(status: Option<&CompletionStatus>) -> Color32 {
     match status {
-        Some(CompletionStatus::Failed(_)) => Color32::from_rgb(168, 32, 40),
-        Some(CompletionStatus::Uploaded) | None => Color32::from_rgb(28, 28, 28),
-        _ => Color32::from_rgb(90, 90, 90),
+        Some(CompletionStatus::Failed(_)) => Color32::from_rgb(255, 140, 140),
+        _ => Color32::WHITE,
     }
 }
 
@@ -388,7 +366,18 @@ impl NoticeThumbs {
         self.images.get(&id).and_then(|image| image.as_ref())
     }
 
-    fn sync(&mut self, ctx: &egui::Context, view: &DesktopView) {
+    /// Still decoding its preview: the toast leaves it out, so the window
+    /// opens at the picture's size instead of shrinking to it.
+    fn loading(&self, notice: &NoticeDisplay) -> bool {
+        preview_job(notice).is_some_and(|job| !self.images.contains_key(&job))
+    }
+
+    /// Anything ready to show; the window is not opened before this.
+    pub fn any_ready(&self, view: &DesktopView) -> bool {
+        view.notices.iter().any(|notice| !self.loading(notice))
+    }
+
+    pub fn sync(&mut self, ctx: &egui::Context, view: &DesktopView) {
         let wanted: Vec<JobId> = view.notices.iter().filter_map(preview_job).collect();
         self.images.retain(|id, _| wanted.contains(id));
         self.pending.retain(|id| wanted.contains(id));
@@ -413,6 +402,7 @@ impl NoticeThumbs {
                 continue;
             }
             let Some(artifact) = find_artifact(view, id).cloned() else {
+                self.images.insert(id, None);
                 continue;
             };
             let Some(tx) = &self.requests else {
@@ -453,30 +443,71 @@ pub fn surface_visible(view: &DesktopView) -> bool {
         && view.lifecycle == crate::app::events::Lifecycle::Running
 }
 
-fn toast_size(count: usize) -> [f32; 2] {
-    let count = count.clamp(1, crate::app::notifications::MAX_VISIBLE_NOTICES) as f32;
-    let tile = PICTURE_H + CAPTION_H + PAD * 2.0;
-    [PICTURE_W + PAD * 2.0, count * tile + (count - 1.0) * GAP]
+/// The picture's own shape, scaled to fit the largest picture box.
+fn fit(original: egui::Vec2) -> egui::Vec2 {
+    let full = egui::vec2(PICTURE_W, PICTURE_H);
+    if !(original.x > 0.0 && original.y > 0.0) {
+        return full;
+    }
+    let scaled = original * (PICTURE_W / original.x).min(PICTURE_H / original.y);
+    scaled.round().max(egui::vec2(48.0, 32.0))
 }
+
+fn card_size(notice: &NoticeDisplay, thumbs: Option<&NoticeThumbs>) -> egui::Vec2 {
+    preview_job(notice)
+        .and_then(|job| thumbs?.texture(job))
+        .map_or(egui::vec2(PICTURE_W, PICTURE_H), |texture| {
+            fit(texture.size_vec2())
+        })
+}
+
+fn toast_size(cards: &[egui::Vec2]) -> [f32; 2] {
+    let width = cards.iter().map(|c| c.x).fold(0.0, f32::max);
+    let height: f32 = cards.iter().map(|c| c.y).sum();
+    let gaps = cards.len().saturating_sub(1) as f32 * BORDER;
+    [width + BORDER * 2.0, height + gaps + BORDER * 2.0]
+}
+
+/// Window title, so the native side can find the toast window.
+pub const TITLE: &str = "VectrCap notifications";
 
 pub fn viewport_builder() -> eframe::egui::ViewportBuilder {
-    viewport_builder_for(1, 1.0, ToastCorner::default())
+    builder(
+        &[egui::vec2(PICTURE_W, PICTURE_H)],
+        1.0,
+        ToastCorner::default(),
+    )
 }
 
-/// Transparent: each toast paints its own tile so it can fade on its own.
+/// Sized to the pictures it shows, so it changes as thumbnails arrive.
 pub fn viewport_builder_for(
-    count: usize,
+    view: &DesktopView,
+    thumbs: &NoticeThumbs,
+    pixels_per_point: f32,
+) -> eframe::egui::ViewportBuilder {
+    let cards: Vec<_> = view
+        .notices
+        .iter()
+        .take(crate::app::notifications::MAX_VISIBLE_NOTICES)
+        .filter(|notice| !thumbs.loading(notice))
+        .map(|notice| card_size(notice, Some(thumbs)))
+        .collect();
+    builder(&cards, pixels_per_point, appearance(view).toast_corner)
+}
+
+fn builder(
+    cards: &[egui::Vec2],
     pixels_per_point: f32,
     corner: ToastCorner,
 ) -> eframe::egui::ViewportBuilder {
-    let size = toast_size(count);
+    let size = toast_size(cards);
     let scale = if pixels_per_point.is_finite() && (0.5..=8.0).contains(&pixels_per_point) {
         pixels_per_point
     } else {
         1.0
     };
     let mut builder = eframe::egui::ViewportBuilder::default()
-        .with_title("VectrCap notifications")
+        .with_title(TITLE)
         .with_inner_size(size)
         .with_min_inner_size(size)
         .with_max_inner_size(size)
@@ -484,7 +515,8 @@ pub fn viewport_builder_for(
         .with_decorations(false)
         .with_active(false)
         .with_taskbar(false)
-        .with_transparent(true)
+        // Shown natively once its opacity is set, so it never flashes opaque.
+        .with_visible(false)
         .with_always_on_top();
     if let Some(position) = toast_position(size, scale, corner) {
         builder = builder.with_position(position);

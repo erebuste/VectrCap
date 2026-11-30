@@ -158,6 +158,39 @@ pub fn never_activate(title: &str) {
     }
 }
 
+/// Whole-window opacity for our window `title` (glow windows have no alpha
+/// surface). First call also makes it layered with square corners, as ShareX.
+#[allow(unsafe_code)]
+pub fn set_window_opacity(title: &str, alpha: u8) {
+    use windows_sys::Win32::Graphics::Dwm::*;
+    let wide: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
+    unsafe {
+        let hwnd = FindWindowW(std::ptr::null(), wide.as_ptr());
+        let mut pid = 0;
+        if hwnd.is_null()
+            || GetWindowThreadProcessId(hwnd, &mut pid) == 0
+            || pid != std::process::id()
+        {
+            return;
+        }
+        let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        if style & WS_EX_LAYERED as isize == 0 {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style | WS_EX_LAYERED as isize);
+            let square = DWMWCP_DONOTROUND;
+            DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+                &square as *const _ as *const _,
+                std::mem::size_of_val(&square) as u32,
+            );
+        }
+        SetLayeredWindowAttributes(hwnd, 0, alpha, LWA_ALPHA);
+        if IsWindowVisible(hwnd) == 0 {
+            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+    }
+}
+
 /// Hands the foreground to `hwnd`. Allowed while one of our windows (the
 /// selection overlay) holds it; best effort otherwise.
 #[allow(unsafe_code)]

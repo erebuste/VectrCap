@@ -214,7 +214,7 @@ fn completion_surface_requests_no_activation_or_taskbar_entry() {
         Some(eframe::egui::WindowLevel::AlwaysOnTop)
     );
     let size = builder.inner_size.unwrap();
-    assert!(size.x <= 240.0 && size.y <= 180.0, "{size:?}");
+    assert!(size.x <= 410.0 && size.y <= 310.0, "{size:?}");
     let position = builder.position.expect("toast position");
     // The toast follows the pointer's monitor (ShareX), else the primary one.
     use vectrcap::platform::windows::{monitors, windows::physical_pointer};
@@ -260,8 +260,12 @@ fn click_notice(
     use vectrcap::ui::completion_notification::draw;
     let ctx = Context::default();
     let mut shown = HashMap::new();
+    // The real toast window, which is exactly as big as its picture.
+    let size = vectrcap::ui::completion_notification::viewport_builder()
+        .inner_size
+        .unwrap_or(Vec2::new(800.0, 600.0));
     let input = |events| RawInput {
-        screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), Vec2::new(800.0, 600.0))),
+        screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), size)),
         events,
         ..Default::default()
     };
