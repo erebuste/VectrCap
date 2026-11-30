@@ -751,6 +751,46 @@ fn general(
                 commands.push(AppCommand::SetNotificationsEnabled(enabled));
             }
         });
+        if notifications_enabled {
+            let mut appearance = settings.appearance;
+            widgets::setting_row(
+                ui,
+                "Notification duration",
+                Some("Hovering a notification keeps it open."),
+                |ui| {
+                    egui::ComboBox::from_id_salt("toast-seconds")
+                        .width(tokens::CONTROL_COLUMN - 16.0)
+                        .selected_text(format!("{} s", appearance.toast_seconds))
+                        .show_ui(ui, |ui| {
+                            for s in
+                                crate::persistence::settings::AppearancePreferences::TOAST_SECONDS
+                            {
+                                ui.selectable_value(
+                                    &mut appearance.toast_seconds,
+                                    s,
+                                    format!("{s} s"),
+                                );
+                            }
+                        });
+                },
+            );
+            widgets::setting_row(ui, "Notification position", None, |ui| {
+                egui::ComboBox::from_id_salt("toast-corner")
+                    .width(tokens::CONTROL_COLUMN - 16.0)
+                    .selected_text(appearance.toast_corner.label())
+                    .show_ui(ui, |ui| {
+                        for c in crate::persistence::settings::ToastCorner::ALL {
+                            ui.selectable_value(&mut appearance.toast_corner, c, c.label());
+                        }
+                    });
+            });
+            if appearance != settings.appearance {
+                commands.push(AppCommand::SetAppearance {
+                    appearance,
+                    revision: settings.revision,
+                });
+            }
+        }
         let label = "Start VectrCap when Windows starts";
         widgets::setting_row(ui, label, None, |ui| {
             let mut startup = settings.startup;

@@ -271,18 +271,64 @@ impl Default for HistoryPreferences {
 /// UI scale relative to the monitor's own Windows DPI scaling; chrome, text,
 /// and hit targets only — never physical capture/media coordinates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, default)]
 pub struct AppearancePreferences {
     pub ui_scale_percent: u16,
+    /// Seconds a toast stays fully visible before its 1 s fade (ShareX: 3).
+    pub toast_seconds: u8,
+    pub toast_corner: ToastCorner,
+}
+
+/// Work-area corner the completion toast sits in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToastCorner {
+    #[default]
+    BottomRight,
+    BottomLeft,
+    TopRight,
+    TopLeft,
+}
+
+impl ToastCorner {
+    pub const ALL: [ToastCorner; 4] = [
+        ToastCorner::BottomRight,
+        ToastCorner::BottomLeft,
+        ToastCorner::TopRight,
+        ToastCorner::TopLeft,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ToastCorner::BottomRight => "Bottom right",
+            ToastCorner::BottomLeft => "Bottom left",
+            ToastCorner::TopRight => "Top right",
+            ToastCorner::TopLeft => "Top left",
+        }
+    }
+
+    pub fn is_top(self) -> bool {
+        matches!(self, ToastCorner::TopRight | ToastCorner::TopLeft)
+    }
+
+    pub fn is_left(self) -> bool {
+        matches!(self, ToastCorner::BottomLeft | ToastCorner::TopLeft)
+    }
 }
 
 impl AppearancePreferences {
     pub const VALID_SCALES: [u16; 5] = [100, 125, 150, 175, 200];
+    pub const TOAST_SECONDS: [u8; 6] = [2, 3, 5, 8, 10, 15];
 
     pub fn validate(&self) -> Result<(), AppError> {
         if !Self::VALID_SCALES.contains(&self.ui_scale_percent) {
             return Err(AppError::InvalidInput(
                 "UI scale must be 100, 125, 150, 175, or 200 percent",
+            ));
+        }
+        if !Self::TOAST_SECONDS.contains(&self.toast_seconds) {
+            return Err(AppError::InvalidInput(
+                "notification duration must be 2, 3, 5, 8, 10, or 15 seconds",
             ));
         }
         Ok(())
@@ -293,6 +339,8 @@ impl Default for AppearancePreferences {
     fn default() -> Self {
         AppearancePreferences {
             ui_scale_percent: 100,
+            toast_seconds: 3,
+            toast_corner: ToastCorner::BottomRight,
         }
     }
 }

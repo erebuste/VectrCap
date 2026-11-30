@@ -706,8 +706,13 @@ pub fn preview_import(bytes: &[u8], current: &Settings) -> Result<ImportPreview,
         "Appearance",
         document.appearance != old.appearance,
         format!(
-            "UI scale {}% -> {}%",
-            old.appearance.ui_scale_percent, document.appearance.ui_scale_percent
+            "UI scale {}% -> {}%, notifications {} s {} -> {} s {}",
+            old.appearance.ui_scale_percent,
+            document.appearance.ui_scale_percent,
+            old.appearance.toast_seconds,
+            old.appearance.toast_corner.label(),
+            document.appearance.toast_seconds,
+            document.appearance.toast_corner.label()
         ),
         false,
     );

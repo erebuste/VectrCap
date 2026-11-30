@@ -265,6 +265,11 @@ impl eframe::App for Shell {
                 super::completion_notification::viewport_builder_for(
                     self.view.notices.len(),
                     ctx.pixels_per_point(),
+                    self.view
+                        .settings
+                        .as_ref()
+                        .map(|s| s.appearance.toast_corner)
+                        .unwrap_or_default(),
                 ),
                 move |ui, _class| {
                     // Read the live snapshot: a disabled preference or dismissed

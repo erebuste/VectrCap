@@ -6,6 +6,7 @@ use crate::app::{
     notifications::{CompletionStatus, LocalPresence, NoticeId, RequestedCompletionAction},
     types::{Artifact, ArtifactKind, JobId},
 };
+use crate::persistence::settings::{AppearancePreferences, ToastCorner};
 use eframe::egui::{self, Color32, TextureHandle, Ui};
 use std::{
     collections::{HashMap, HashSet},
@@ -18,10 +19,32 @@ const PICTURE_H: f32 = 112.0;
 const CAPTION_H: f32 = 18.0;
 const PAD: f32 = 8.0;
 const GAP: f32 = 8.0;
-/// ShareX: 3 s on screen plus a 1 s fade.
-const TOAST_TTL: Duration = Duration::from_secs(4);
+const FADE_IN: Duration = Duration::from_millis(200);
+/// ShareX: the toast fades out over its last second.
+const FADE_OUT: Duration = Duration::from_secs(1);
+/// How far a new toast slides in from the screen edge.
+const SLIDE: f32 = 24.0;
 /// Same inset Windows uses between a native toast and the work-area corner.
 const CORNER_MARGIN: f32 = 16.0;
+
+/// Full time on screen: the chosen visible seconds plus the fade-out.
+pub fn toast_ttl(visible_seconds: u8) -> Duration {
+    Duration::from_secs(u64::from(visible_seconds)) + FADE_OUT
+}
+
+/// 0..=1: fades in over `FADE_IN`, holds, fades out over the last `FADE_OUT`.
+pub fn toast_opacity(age: Duration, ttl: Duration) -> f32 {
+    let fade_in = age.as_secs_f32() / FADE_IN.as_secs_f32();
+    let fade_out = ttl.saturating_sub(age).as_secs_f32() / FADE_OUT.as_secs_f32();
+    fade_in.min(fade_out).clamp(0.0, 1.0)
+}
+
+fn appearance(view: &DesktopView) -> AppearancePreferences {
+    view.settings
+        .as_ref()
+        .map(|s| s.appearance)
+        .unwrap_or_default()
+}
 
 pub fn expired_notice_ids(
     shown: &HashMap<NoticeId, Instant>,
@@ -89,42 +112,84 @@ fn paint(
     for notice in &view.notices {
         shown.entry(notice.view.id()).or_insert(now);
     }
-    let expired = expired_notice_ids(shown, now, TOAST_TTL);
+    let prefs = appearance(view);
+    let ttl = toast_ttl(prefs.toast_seconds);
+    // ShareX: hovering stops the timer and restores full opacity; leaving
+    // starts the full duration again.
+    let hovered = ui
+        .ctx()
+        .input(|i| i.pointer.hover_pos())
+        .is_some_and(|p| ui.max_rect().contains(p));
+    if hovered && let Some(held) = now.checked_sub(FADE_IN) {
+        for start in shown.values_mut() {
+            *start = (*start).max(held);
+        }
+    }
+    let expired = expired_notice_ids(shown, now, ttl);
     let mut commands: Vec<_> = expired
         .iter()
         .copied()
         .map(AppCommand::DismissNotice)
         .collect();
-    let fill = toast_fill(ui);
-    ui.painter()
-        .rect_filled(ui.max_rect(), egui::CornerRadius::ZERO, fill);
-    egui::Frame::new()
-        .fill(fill)
-        .stroke(egui::Stroke::NONE)
-        .inner_margin(egui::Margin::same(PAD as i8))
-        .show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = GAP;
-            for notice in &view.notices {
-                let id = notice.view.id();
-                if expired.contains(&id) {
-                    continue;
-                }
-                commands.extend(card(ui, notice, thumbs));
-            }
+    // Newest toast sits nearest the chosen corner.
+    let mut order: Vec<&NoticeDisplay> = view.notices.iter().collect();
+    if prefs.toast_corner.is_top() {
+        order.reverse();
+    }
+    let outward = if prefs.toast_corner.is_left() {
+        -1.0
+    } else {
+        1.0
+    };
+    let mut animating = false;
+    ui.spacing_mut().item_spacing.y = GAP;
+    for notice in order {
+        let id = notice.view.id();
+        if expired.contains(&id) {
+            continue;
+        }
+        let age = shown.get(&id).map_or(Duration::ZERO, |start| {
+            now.saturating_duration_since(*start)
         });
+        let opacity = toast_opacity(age, ttl);
+        animating |= opacity < 1.0;
+        let entering = 1.0 - (age.as_secs_f32() / FADE_IN.as_secs_f32()).min(1.0);
+        let slide = entering * entering * SLIDE * outward;
+        commands.extend(card(ui, notice, thumbs, opacity, slide));
+    }
+    if animating {
+        ui.ctx().request_repaint();
+    }
     commands
 }
 
-fn card(ui: &mut Ui, notice: &NoticeDisplay, thumbs: Option<&NoticeThumbs>) -> Vec<AppCommand> {
+fn card(
+    ui: &mut Ui,
+    notice: &NoticeDisplay,
+    thumbs: Option<&NoticeThumbs>,
+    opacity: f32,
+    slide: f32,
+) -> Vec<AppCommand> {
     let action = primary_action(notice);
     // Every card takes clicks: right click closes it, as in ShareX.
-    let (rect, response) = ui.allocate_exact_size(
-        egui::vec2(PICTURE_W, PICTURE_H + CAPTION_H),
+    let (slot, response) = ui.allocate_exact_size(
+        egui::vec2(PICTURE_W + PAD * 2.0, PICTURE_H + CAPTION_H + PAD * 2.0),
         egui::Sense::click(),
     );
     if response.secondary_clicked() {
         return vec![AppCommand::DismissNotice(notice.view.id())];
     }
+    let tile = slot.translate(egui::vec2(slide, 0.0));
+    let mut painter = ui.painter().clone();
+    painter.set_opacity(opacity);
+    painter.rect(
+        tile,
+        egui::CornerRadius::ZERO,
+        toast_fill(ui),
+        ui.visuals().widgets.noninteractive.bg_stroke,
+        egui::StrokeKind::Inside,
+    );
+    let rect = tile.shrink(PAD);
     let picture = egui::Rect::from_min_size(rect.min, egui::vec2(PICTURE_W, PICTURE_H));
     let caption = egui::Rect::from_min_size(
         egui::pos2(rect.min.x, picture.max.y),
@@ -135,17 +200,16 @@ fn card(ui: &mut Ui, notice: &NoticeDisplay, thumbs: Option<&NoticeThumbs>) -> V
     } else {
         Color32::from_rgb(214, 214, 214)
     };
-    ui.painter()
-        .rect_filled(picture, egui::CornerRadius::same(4), placeholder);
+    painter.rect_filled(picture, egui::CornerRadius::same(4), placeholder);
     if let Some(job) = preview_job(notice)
         && let Some(texture) = thumbs.and_then(|thumbs| thumbs.texture(job))
     {
-        paint_fit(ui, picture, texture);
+        paint_fit(&painter, picture, texture);
     }
     let status = (!notice.view.is_batch())
         .then(|| notice.view.items().first().map(|item| item.status()))
         .flatten();
-    ui.painter().with_clip_rect(caption).text(
+    painter.with_clip_rect(caption).text(
         caption.left_center(),
         egui::Align2::LEFT_CENTER,
         caption_text(notice),
@@ -170,13 +234,13 @@ fn card(ui: &mut Ui, notice: &NoticeDisplay, thumbs: Option<&NoticeThumbs>) -> V
     vec![]
 }
 
-fn paint_fit(ui: &Ui, bounds: egui::Rect, texture: &TextureHandle) {
+fn paint_fit(painter: &egui::Painter, bounds: egui::Rect, texture: &TextureHandle) {
     let original = texture.size_vec2();
     if original.x <= 0.0 || original.y <= 0.0 {
         return;
     }
     let size = original * ((bounds.width() / original.x).min(bounds.height() / original.y));
-    ui.painter().image(
+    painter.image(
         texture.id(),
         egui::Rect::from_center_size(bounds.center(), size),
         egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
@@ -391,16 +455,20 @@ pub fn surface_visible(view: &DesktopView) -> bool {
 
 fn toast_size(count: usize) -> [f32; 2] {
     let count = count.clamp(1, crate::app::notifications::MAX_VISIBLE_NOTICES) as f32;
-    let card = PICTURE_H + CAPTION_H;
-    let height = PAD * 2.0 + count * card + (count - 1.0) * GAP;
-    [PICTURE_W + PAD * 2.0, height]
+    let tile = PICTURE_H + CAPTION_H + PAD * 2.0;
+    [PICTURE_W + PAD * 2.0, count * tile + (count - 1.0) * GAP]
 }
 
 pub fn viewport_builder() -> eframe::egui::ViewportBuilder {
-    viewport_builder_for(1, 1.0)
+    viewport_builder_for(1, 1.0, ToastCorner::default())
 }
 
-pub fn viewport_builder_for(count: usize, pixels_per_point: f32) -> eframe::egui::ViewportBuilder {
+/// Transparent: each toast paints its own tile so it can fade on its own.
+pub fn viewport_builder_for(
+    count: usize,
+    pixels_per_point: f32,
+    corner: ToastCorner,
+) -> eframe::egui::ViewportBuilder {
     let size = toast_size(count);
     let scale = if pixels_per_point.is_finite() && (0.5..=8.0).contains(&pixels_per_point) {
         pixels_per_point
@@ -416,15 +484,16 @@ pub fn viewport_builder_for(count: usize, pixels_per_point: f32) -> eframe::egui
         .with_decorations(false)
         .with_active(false)
         .with_taskbar(false)
+        .with_transparent(true)
         .with_always_on_top();
-    if let Some(position) = toast_position(size, scale) {
+    if let Some(position) = toast_position(size, scale, corner) {
         builder = builder.with_position(position);
     }
     builder
 }
 
 /// ShareX shows the toast on the active monitor: the one under the pointer.
-fn toast_position(size: [f32; 2], scale: f32) -> Option<[f32; 2]> {
+fn toast_position(size: [f32; 2], scale: f32, corner: ToastCorner) -> Option<[f32; 2]> {
     use crate::platform::windows::{monitors, windows::physical_pointer};
     let area = physical_pointer()
         .ok()
@@ -435,14 +504,15 @@ fn toast_position(size: [f32; 2], scale: f32) -> Option<[f32; 2]> {
                 .find(|a| a.contains(p))
         })
         .or_else(|| monitors::primary_work_area().ok())?;
-    Some(toast_corner(area, size, scale))
+    Some(toast_corner(area, size, scale, corner))
 }
 
-/// Bottom-right of a work area, in logical points. The work area already excludes the taskbar.
+/// A corner of a work area, in logical points. The work area already excludes the taskbar.
 fn toast_corner(
     area: crate::capture::geometry::PhysicalRect,
     size: [f32; 2],
     scale: f32,
+    corner: ToastCorner,
 ) -> [f32; 2] {
     let scale = if scale.is_finite() && (0.5..=8.0).contains(&scale) {
         scale
@@ -453,9 +523,19 @@ fn toast_corner(
     let top = area.top() as f32 / scale;
     let right = area.right() as f32 / scale;
     let bottom = area.bottom() as f32 / scale;
+    let x = if corner.is_left() {
+        left + CORNER_MARGIN
+    } else {
+        right - size[0] - CORNER_MARGIN
+    };
+    let y = if corner.is_top() {
+        top + CORNER_MARGIN
+    } else {
+        bottom - size[1] - CORNER_MARGIN
+    };
     [
-        (right - size[0] - CORNER_MARGIN).max(left),
-        (bottom - size[1] - CORNER_MARGIN).max(top),
+        x.min(right - size[0]).max(left),
+        y.min(bottom - size[1]).max(top),
     ]
 }
 
@@ -463,21 +543,30 @@ fn toast_corner(
 mod tests {
     use super::*;
     use crate::capture::geometry::PhysicalRect;
+    const BR: ToastCorner = ToastCorner::BottomRight;
 
     #[test]
     fn toast_sits_in_the_bottom_right_of_the_work_area() {
         let area = PhysicalRect::new(0, 0, 1920, 1080).unwrap();
         let size = [212.0, 146.0];
-        let [x, y] = toast_corner(area, size, 1.0);
+        let [x, y] = toast_corner(area, size, 1.0, BR);
         assert_eq!(x, 1920.0 - size[0] - CORNER_MARGIN);
         assert_eq!(y, 1080.0 - size[1] - CORNER_MARGIN);
+    }
+
+    #[test]
+    fn toast_can_sit_in_the_top_left_corner() {
+        let area = PhysicalRect::new(-1920, 40, 1920, 1000).unwrap();
+        let [x, y] = toast_corner(area, [212.0, 146.0], 1.0, ToastCorner::TopLeft);
+        assert_eq!(x, -1920.0 + CORNER_MARGIN);
+        assert_eq!(y, 40.0 + CORNER_MARGIN);
     }
 
     #[test]
     fn toast_corner_follows_a_scaled_work_area_that_excludes_the_taskbar() {
         let area = PhysicalRect::new(-1920, 40, 1920, 1000).unwrap();
         let size = [212.0, 146.0];
-        let [x, y] = toast_corner(area, size, 2.0);
+        let [x, y] = toast_corner(area, size, 2.0, BR);
         assert_eq!(x, 0.0 - size[0] - CORNER_MARGIN);
         assert_eq!(y, 520.0 - size[1] - CORNER_MARGIN);
     }
@@ -485,8 +574,20 @@ mod tests {
     #[test]
     fn toast_corner_stays_inside_a_work_area_smaller_than_the_card() {
         let area = PhysicalRect::new(10, 20, 100, 80).unwrap();
-        let [x, y] = toast_corner(area, [212.0, 146.0], 1.0);
-        assert_eq!(x, 10.0);
-        assert_eq!(y, 20.0);
+        for corner in ToastCorner::ALL {
+            let [x, y] = toast_corner(area, [212.0, 146.0], 1.0, corner);
+            assert_eq!((x, y), (10.0, 20.0), "{corner:?}");
+        }
+    }
+
+    #[test]
+    fn toast_fades_in_holds_and_fades_out() {
+        let ttl = toast_ttl(3);
+        assert_eq!(ttl, Duration::from_secs(4));
+        assert_eq!(toast_opacity(Duration::ZERO, ttl), 0.0);
+        assert_eq!(toast_opacity(Duration::from_secs(2), ttl), 1.0);
+        let half = toast_opacity(Duration::from_millis(3500), ttl);
+        assert!((half - 0.5).abs() < 0.01, "{half}");
+        assert_eq!(toast_opacity(ttl, ttl), 0.0);
     }
 }
