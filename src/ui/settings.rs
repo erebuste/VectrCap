@@ -698,6 +698,27 @@ impl SettingsPane {
                 if let Some(next) = next_default {
                     question.push_str(&format!(" {} becomes the default.", next.name));
                 }
+                // Tasks pinned to this connection fall back to the default.
+                let pinned = std::iter::once(&settings.tasks.global)
+                    .chain(settings.tasks.overrides.values())
+                    .any(|p| {
+                        p.destination
+                            == crate::app::destinations::DestinationSelection::Specific(id)
+                    });
+                let fallback = next_default
+                    .or_else(|| {
+                        settings
+                            .destinations
+                            .default_id()
+                            .and_then(|d| settings.destinations.get(d))
+                    })
+                    .filter(|_| pinned);
+                if let Some(fallback) = fallback {
+                    question.push_str(&format!(
+                        " Tasks that upload to {name} will use {} instead.",
+                        fallback.name
+                    ));
+                }
                 question.push_str(" Unfinished uploads or workflows can prevent removal.");
                 widgets::card_block(ui, |ui| {
                     ui.label(question);
