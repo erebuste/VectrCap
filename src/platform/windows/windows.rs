@@ -101,6 +101,11 @@ impl Windows {
         let mut next = HashMap::new();
         let mut candidates = vec![];
         let mut visited = HashSet::new();
+        let known: HashMap<_, _> = self
+            .entries
+            .iter()
+            .map(|(id, old)| ((old.hwnd, old.pid, old.tid), *id))
+            .collect();
         // Enumerate inventory first, then walk documented z-order links with a hard bound
         // and cycle detection, so destruction/reordering can never cause an infinite loop.
         let mut hwnd = unsafe { GetTopWindow(std::ptr::null_mut()) };
@@ -113,14 +118,7 @@ impl Windows {
             if inventory.handles.contains(&(hwnd as usize))
                 && let Some(window) = read_window(hwnd)
             {
-                let existing = self
-                    .entries
-                    .iter()
-                    .find(|(_, old)| {
-                        old.hwnd == window.hwnd && old.pid == window.pid && old.tid == window.tid
-                    })
-                    .map(|(id, _)| *id);
-                let id = match existing {
+                let id = match known.get(&(window.hwnd, window.pid, window.tid)).copied() {
                     Some(id) => id,
                     None => WindowId::new(
                         NEXT_TOKEN
@@ -502,7 +500,9 @@ pub(crate) fn with_utility_capture<T>(
                 unsafe {
                     if affinity_identity(hwnd, tid) && SetWindowDisplayAffinity(hwnd, affinity) == 0
                     {
-                        eprintln!("restoring utility source window affinity failed");
+                        crate::diagnostics::log::write(
+                            "restoring utility source window affinity failed",
+                        );
                     }
                 }
             }
@@ -537,7 +537,7 @@ pub fn unregister_pin_window(id: crate::pin::PinId) {
     if let Ok(mut pins) = native_pins().lock()
         && let Err(error) = pins.retire(id)
     {
-        eprintln!("retiring reference window failed: {error}");
+        crate::diagnostics::log::write(&format!("retiring reference window failed: {error}"));
     }
 }
 #[allow(unsafe_code)]
@@ -546,8 +546,25 @@ fn find_pin(id: crate::pin::PinId) -> Option<HWND> {
         .encode_utf16()
         .chain([0])
         .collect();
-    let hwnd = unsafe { FindWindowW(std::ptr::null(), title.as_ptr()) };
-    (!hwnd.is_null()).then_some(hwnd)
+    // Another process may own a window with the same title; skip past it.
+    let mut hwnd = std::ptr::null_mut();
+    loop {
+        hwnd = unsafe {
+            windows_sys::Win32::UI::WindowsAndMessaging::FindWindowExW(
+                std::ptr::null_mut(),
+                hwnd,
+                std::ptr::null(),
+                title.as_ptr(),
+            )
+        };
+        if hwnd.is_null() {
+            return None;
+        }
+        let mut pid = 0;
+        if unsafe { GetWindowThreadProcessId(hwnd, &mut pid) } != 0 && pid == std::process::id() {
+            return Some(hwnd);
+        }
+    }
 }
 #[allow(unsafe_code)]
 pub fn pin_window_scale(id: crate::pin::PinId) -> Option<f32> {
@@ -642,7 +659,9 @@ impl Drop for PinCaptureGuard {
                 .map_err(|_| AppError::Capture("native pin registry unavailable"))
                 .and_then(|mut pins| pins.restore_after_capture());
             if let Err(error) = result {
-                eprintln!("restoring reference windows after capture failed: {error}");
+                crate::diagnostics::log::write(&format!(
+                    "restoring reference windows after capture failed: {error}"
+                ));
             }
         }
     }

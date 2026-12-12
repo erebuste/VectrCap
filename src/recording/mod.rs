@@ -33,6 +33,28 @@ pub struct EncodedRecording {
     // Temporary output remains owned until explicitly saved/staged by the caller.
     pub(crate) _directory: tempfile::TempDir,
 }
+/// Removes recording folders a crash left behind; a live recording's folder is
+/// younger than `min_age`. Best effort: anything that can't be removed stays.
+pub fn sweep_orphans(root: &Path, min_age: Duration) -> usize {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("vectrcap-recording-")
+                && entry.file_type().is_ok_and(|t| t.is_dir())
+                && entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .is_ok_and(|t| t.elapsed().is_ok_and(|age| age >= min_age))
+        })
+        .filter(|entry| std::fs::remove_dir_all(entry.path()).is_ok())
+        .count()
+}
 pub(crate) struct OutputFile {
     dir: tempfile::TempDir,
     pub partial: PathBuf,

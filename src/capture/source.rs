@@ -334,7 +334,9 @@ impl NativeCapture {
         if let Some(pins) = self.pins.take()
             && let Err(error) = pins.restore()
         {
-            eprintln!("restoring reference windows after capture failed: {error}");
+            crate::diagnostics::log::write(&format!(
+                "restoring reference windows after capture failed: {error}"
+            ));
         }
         result
     }

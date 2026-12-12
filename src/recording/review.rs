@@ -200,7 +200,9 @@ impl RecordingReview {
         self.history_record_failed = history
             .record_recording(a, &self.metadata, self.created.timestamp_millis())
             .inspect_err(|error| {
-                eprintln!("recording history bookkeeping after successful save failed: {error}")
+                crate::diagnostics::log::write(&format!(
+                    "recording history bookkeeping after successful save failed: {error}"
+                ))
             })
             .is_err();
         Ok(())

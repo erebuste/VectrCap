@@ -344,16 +344,16 @@ impl Client {
                 .map_err(|_| AppError::Capture("audio packet acquisition failed"))?;
             // Every successful GetBuffer is paired with ReleaseBuffer even when validation fails.
             let result = (|| {
-                if flags
-                    & (AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32
-                        | AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR.0 as u32)
-                    != 0
-                {
-                    return Err(AppError::Capture(
-                        "WASAPI reported discontinuity or invalid timestamp",
-                    ));
+                // A discontinuity (a glitch; often the first packet after Start)
+                // is not fatal: the packet keeps its device position and QPC time,
+                // PacketClock still checks they agree, and the timeline fills the
+                // missing span with silence. Only unusable timestamps stop capture.
+                if flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR.0 as u32 != 0 {
+                    return Err(AppError::Capture("WASAPI reported an invalid timestamp"));
                 }
-                if flags & !(AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0 || frames > self.rate / 4 {
+                let known = AUDCLNT_BUFFERFLAGS_SILENT.0 as u32
+                    | AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32;
+                if flags & !known != 0 || frames > self.rate / 4 {
                     return Err(AppError::Capture(
                         "unsupported audio flags or oversized packet",
                     ));

@@ -382,7 +382,9 @@ impl<S: PinWindowSystem> PinWindowRegistry<S> {
         if let Err(error) = result {
             for (handle, visible) in hidden {
                 if let Err(restore) = self.system.set_visible(handle, visible) {
-                    eprintln!("pin visibility rollback failed: {restore}");
+                    crate::diagnostics::log::write(&format!(
+                        "pin visibility rollback failed: {restore}"
+                    ));
                 }
             }
             return Err(error);

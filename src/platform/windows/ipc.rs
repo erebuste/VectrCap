@@ -363,7 +363,7 @@ mod native {
         loop {
             tokio::select! {
                 _=shutdown.cancelled()=>break,
-                result=server.connect()=>if result.is_err(){eprintln!("secured instance pipe connection failed");return;}
+                result=server.connect()=>if result.is_err(){crate::diagnostics::log::write("secured instance pipe connection failed");return;}
             }
             use std::os::windows::io::AsRawHandle;
             let mut session = 0;
@@ -390,7 +390,9 @@ mod native {
             if let Err(error) = server.disconnect()
                 && error.raw_os_error() != Some(233)
             {
-                eprintln!("secured instance pipe disconnect failed; restart required");
+                crate::diagnostics::log::write(
+                    "secured instance pipe disconnect failed; restart required",
+                );
                 return;
             }
         }

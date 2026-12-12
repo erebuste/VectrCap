@@ -944,3 +944,30 @@ fn recording_selection_cannot_enable_annotation_tools() {
     assert!(overlay.set_tool(AnnotationTool::Freehand).is_err());
     assert_eq!(overlay.tool(), AnnotationTool::Region);
 }
+
+#[test]
+fn startup_sweep_removes_only_old_recording_folders() {
+    let root = tempfile::tempdir().unwrap();
+    let old = root.path().join("vectrcap-recording-old");
+    let fresh = root.path().join("vectrcap-recording-fresh");
+    let other = root.path().join("unrelated");
+    for dir in [&old, &fresh, &other] {
+        std::fs::create_dir(dir).unwrap();
+        std::fs::write(dir.join("partial.mp4"), b"x").unwrap();
+    }
+    let day_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 86_400);
+    for dir in [&old, &other] {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(0x0200_0000) // FILE_FLAG_BACKUP_SEMANTICS opens a directory.
+            .open(dir)
+            .unwrap()
+            .set_modified(day_ago)
+            .unwrap();
+    }
+    let removed =
+        vectrcap::recording::sweep_orphans(root.path(), std::time::Duration::from_secs(86_400));
+    assert_eq!(removed, 1);
+    assert!(!old.exists() && fresh.exists() && other.exists());
+}

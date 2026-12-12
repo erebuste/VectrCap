@@ -165,7 +165,9 @@ pub fn acquire_screenshot(
     // A restore failure must not discard an already-successful (or already-failed)
     // capture result; it is logged the same way PinCaptureGuard's Drop impl does.
     if let Err(error) = pins.restore() {
-        eprintln!("restoring reference windows after capture failed: {error}");
+        crate::diagnostics::log::write(&format!(
+            "restoring reference windows after capture failed: {error}"
+        ));
     }
     result
 }
@@ -695,7 +697,7 @@ pub fn acquire_scrolling_selection(
     )?);
     let windows = service.into_source().windows;
     if let Err(error) = pins.restore() {
-        eprintln!("restoring reference windows failed: {error}");
+        crate::diagnostics::log::write(&format!("restoring reference windows failed: {error}"));
     }
     Ok(ScrollingSelectionSnapshot {
         snapshot: result?,

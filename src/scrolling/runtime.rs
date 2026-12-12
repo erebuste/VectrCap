@@ -205,7 +205,7 @@ impl NativeGuard {
 impl Drop for NativeGuard {
     fn drop(&mut self) {
         if let Err(error) = self.stop() {
-            eprintln!("scroll source shutdown failed: {error}");
+            crate::diagnostics::log::write(&format!("scroll source shutdown failed: {error}"));
         }
     }
 }

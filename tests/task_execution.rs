@@ -652,3 +652,38 @@ fn existing_admission_repairs_an_interrupted_workflow_link() {
         Some(first.id)
     );
 }
+#[test]
+fn pruning_keeps_unfinished_and_newest_completed_workflows() {
+    let s = settings(true);
+    let temp = tempfile::tempdir().unwrap();
+    let h = History::open(&temp.path().join("history.db")).unwrap();
+    let mut completed = vec![];
+    for _ in 0..4 {
+        let mut r = runner(&s, TaskIntent::Direct(CaptureTask::Upload));
+        drive(&mut r, TaskInput::Start);
+        assert!(r.complete());
+        h.save_task_workflow(&r).unwrap();
+        completed.push(r.context().id);
+    }
+    let mut unfinished = runner(&s, TaskIntent::Direct(CaptureTask::Upload));
+    unfinished.handle(TaskInput::Start);
+    assert!(!unfinished.complete());
+    h.save_task_workflow(&unfinished).unwrap();
+
+    let mut removed = h.prune_task_workflows(2).unwrap();
+    removed.sort();
+    let mut oldest = completed[..2].to_vec();
+    oldest.sort();
+    assert_eq!(removed, oldest);
+    let left: Vec<_> = h
+        .task_workflows()
+        .unwrap()
+        .iter()
+        .map(|r| r.context().id)
+        .collect();
+    assert_eq!(
+        left,
+        vec![completed[2], completed[3], unfinished.context().id]
+    );
+    assert!(h.prune_task_workflows(2).unwrap().is_empty());
+}

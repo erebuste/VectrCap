@@ -444,6 +444,53 @@ impl ArtifactStore {
     }
 }
 
+impl ArtifactStore {
+    /// Keeps History's local copies within `budget` bytes, newest first. Never
+    /// removes a file an unfinished upload `needed`, or one written in the last
+    /// hour (staged but not yet admitted). History treats a removed file as
+    /// "no longer available".
+    pub fn trim(&self, needed: &HashSet<ArtifactId>, budget: u64) -> Result<usize, AppError> {
+        const STAGE: &str = "trimming the staging folder";
+        let _guard = self
+            .staging
+            .lock()
+            .map_err(|_| AppError::Persistence("staging lock poisoned"))?;
+        let mut files = vec![];
+        for entry in fs::read_dir(&self.root).map_err(|e| AppError::io(STAGE, &e))? {
+            let entry = entry.map_err(|e| AppError::io(STAGE, &e))?;
+            let name = entry.file_name();
+            let Some(id) = name.to_str().and_then(spool_id) else {
+                continue;
+            };
+            let meta = entry.metadata().map_err(|e| AppError::io(STAGE, &e))?;
+            if needed.contains(&id) || !meta.is_file() {
+                continue;
+            }
+            let modified = meta.modified().map_err(|e| AppError::io(STAGE, &e))?;
+            files.push((modified, meta.len(), entry.path()));
+        }
+        files.sort_by_key(|a| std::cmp::Reverse(a.0));
+        let recent = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        let (mut kept, mut removed) = (0u64, 0);
+        for (modified, len, path) in files {
+            kept = kept.saturating_add(len);
+            if kept <= budget || modified > recent {
+                continue;
+            }
+            let file = match winfs::open_owned_by_path(&path) {
+                Ok(file) => file,
+                // Open elsewhere (a History preview, an upload): try next time.
+                Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION) => continue,
+                Err(e) if e.kind() == io::ErrorKind::InvalidInput => continue,
+                Err(e) => return Err(AppError::io(STAGE, &e)),
+            };
+            winfs::delete_by_handle(&file).map_err(|e| AppError::io(STAGE, &e))?;
+            removed += 1;
+        }
+        Ok(removed)
+    }
+}
+
 /// Upload source guard from `ArtifactStore::open_verified`: an open spool
 /// handle whose bytes were hashed against the artifact record and cannot be
 /// modified, renamed, or deleted while this value lives. Uploads read (and
@@ -581,6 +628,33 @@ mod tests {
         assert!(matches!(outcome, Err(AppError::Cancelled)));
         assert!(spool_is_empty(&store));
         assert_eq!(fs::read(source).unwrap(), b"synthetic");
+    }
+    #[test]
+    fn trim_keeps_newest_needed_and_recent_files_within_budget() {
+        let (_dir, store) = fixture();
+        let hours_ago =
+            |h: u64| std::time::SystemTime::now() - std::time::Duration::from_secs(h * 3600);
+        let spool = |modified, len: usize| {
+            let id = ArtifactId(Uuid::new_v4());
+            let file = fs::File::create(store.spool_path(id)).unwrap();
+            file.set_len(len as u64).unwrap();
+            file.set_modified(modified).unwrap();
+            id
+        };
+        let recent_big = spool(std::time::SystemTime::now(), 100);
+        let newest_old = spool(hours_ago(2), 10);
+        let older = spool(hours_ago(3), 10);
+        let needed = spool(hours_ago(4), 10);
+        let removed = store.trim(&HashSet::from([needed]), 115).unwrap();
+        assert_eq!(removed, 1);
+        for (id, present) in [
+            (recent_big, true),
+            (newest_old, true),
+            (older, false),
+            (needed, true),
+        ] {
+            assert_eq!(store.spool_path(id).exists(), present, "{id:?}");
+        }
     }
     fn spool_is_empty(store: &ArtifactStore) -> bool {
         fs::read_dir(store.root())

@@ -216,6 +216,9 @@ pub struct AppController {
     /// What History should bring into view; cleared when another page is shown.
     pub history_focus: Option<super::events::HistoryFocus>,
 }
+const KEEP_COMPLETED_WORKFLOWS: usize = 100;
+/// History keeps local copies of past uploads up to this size, newest first.
+const SPOOL_BUDGET: u64 = 1 << 30;
 impl AppController {
     /// Opens History with `focus` in view (replaces the old Uploads, Task
     /// results and Batch summary pages).
@@ -255,6 +258,14 @@ impl AppController {
             history.clone(),
             references.clone(),
         )?;
+        history.prune_task_workflows(KEEP_COMPLETED_WORKFLOWS)?;
+        // Housekeeping only: a failure here must not stop the app from opening.
+        if let Err(error) = history
+            .artifacts_needing_spool()
+            .and_then(|needed| artifacts.trim(&needed, SPOOL_BUDGET))
+        {
+            crate::diagnostics::log::write(&format!("trimming upload copies failed: {error}"));
+        }
         let recovered = history.task_workflows()?;
         let window = manager
             .settings()
@@ -935,7 +946,29 @@ impl AppController {
     pub fn dispatch(&mut self, command: AppCommand) -> Vec<AppEffect> {
         let mut effects = self.dispatch_inner(command);
         effects.extend(self.finish_deferred_import());
+        effects.extend(self.prune_completed_workflows());
         effects
+    }
+    /// Completed workflows only feed History's "what ran"; keep the newest
+    /// few so memory, startup and every view refresh stay bounded.
+    fn prune_completed_workflows(&mut self) -> Option<AppEffect> {
+        let completed = self.task_runners.values().filter(|r| r.complete()).count();
+        if completed <= KEEP_COMPLETED_WORKFLOWS + 20 {
+            return None;
+        }
+        match self.history.prune_task_workflows(KEEP_COMPLETED_WORKFLOWS) {
+            Ok(removed) => {
+                for id in removed {
+                    self.task_runners.remove(&id);
+                }
+                self.history
+                    .artifacts_needing_spool()
+                    .and_then(|needed| self.artifacts.trim(&needed, SPOOL_BUDGET))
+                    .err()
+                    .map(AppEffect::Error)
+            }
+            Err(error) => Some(AppEffect::Error(error)),
+        }
     }
     fn dispatch_inner(&mut self, command: AppCommand) -> Vec<AppEffect> {
         if matches!(command, AppCommand::Quit) && self.lifecycle != Lifecycle::Running {
@@ -1738,6 +1771,7 @@ impl AppController {
     pub fn on_event(&mut self, event: AppEvent) -> Vec<AppEffect> {
         let mut effects = self.on_event_inner(event);
         effects.extend(self.finish_deferred_import());
+        effects.extend(self.prune_completed_workflows());
         effects
     }
     fn on_event_inner(&mut self, event: AppEvent) -> Vec<AppEffect> {

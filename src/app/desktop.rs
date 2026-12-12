@@ -731,7 +731,10 @@ impl Effects {
                     }
                     self.state.connection = None;
                 }
-                AppEffect::Error(error) => self.state.error = Some(error),
+                AppEffect::Error(error) => {
+                    crate::diagnostics::log::write(&error.to_string());
+                    self.state.error = Some(error)
+                }
                 AppEffect::StageFiles { batch, paths } => {
                     self.stage_files(batch, paths.into_iter().enumerate().collect())
                 }
@@ -802,11 +805,22 @@ impl Effects {
                 | AppEffect::WorkflowAccepted(_) => {}
             }
         }
-        self.state.jobs = history.shell_jobs()?;
-        self.state
-            .transfers
-            .retain(|id, _| self.state.jobs.iter().any(|job| job.id == *id));
-        self.state.queue_paused = history.queue_paused()?;
+        // A refresh read can fail transiently (SQLITE_BUSY past the timeout while
+        // another program holds the database). Show it and keep the last view;
+        // ending the session here would stop every upload until restart.
+        match history.shell_jobs() {
+            Ok(jobs) => {
+                self.state.jobs = jobs;
+                self.state
+                    .transfers
+                    .retain(|id, _| self.state.jobs.iter().any(|job| job.id == *id));
+            }
+            Err(error) => self.state.error = Some(error),
+        }
+        match history.queue_paused() {
+            Ok(paused) => self.state.queue_paused = paused,
+            Err(error) => self.state.error = Some(error),
+        }
         Ok(())
     }
     fn publish(&self, view: &Mutex<DesktopView>, wake: &dyn Fn()) {
@@ -1002,7 +1016,12 @@ async fn serve(
         if ingress_revision != controller.settings().revision {
             ingress_revision = controller.settings().revision;
             match controller.resume_ingress() {
-                Ok(out) => effects.apply(out, &history).await?,
+                Ok(out) => {
+                    // Same exit as every other apply failure: through the drain below.
+                    if let Err(error) = effects.apply(out, &history).await {
+                        break Err(error);
+                    }
+                }
                 Err(error) => effects.state.error = Some(error),
             }
         }

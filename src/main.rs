@@ -13,7 +13,11 @@ use vectrcap::{
 };
 
 fn main() {
-    if run().is_err() {
+    if let Ok(paths) = vectrcap::persistence::AppPaths::current_user() {
+        vectrcap::diagnostics::log::init(&paths.root);
+    }
+    if let Err(error) = run() {
+        vectrcap::diagnostics::log::write(&format!("startup failed: {error}"));
         startup_error();
     }
     // After everything in `run` is dropped, including the single-instance lock.
@@ -47,6 +51,10 @@ fn run() -> Result<(), AppError> {
         };
     };
     vectrcap::update::start();
+    vectrcap::recording::sweep_orphans(
+        &std::env::temp_dir(),
+        std::time::Duration::from_secs(24 * 60 * 60),
+    );
     let root = vectrcap::persistence::AppPaths::current_user()?.root;
     std::fs::create_dir_all(&root).map_err(|e| AppError::Io {
         stage: "opening application data",

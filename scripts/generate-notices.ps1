@@ -78,6 +78,9 @@ try {
     # Git may check the same lockfile out with LF or CRLF. Fingerprint its
     # canonical UTF-8/LF text so packaging does not depend on core.autocrlf.
     $lockText = [IO.File]::ReadAllText((Join-Path $taskRepoRoot 'Cargo.lock')).Replace("`r`n", "`n")
+    # VectrCap's own version is not a dependency: mask it so a version bump
+    # alone does not make these notices stale.
+    $lockText = $lockText -replace '(?m)(^name = "vectrcap"\nversion = )"[^"]*"', '$1"*"'
     $lockSha = [Security.Cryptography.SHA256]::Create()
     try {
         $lockHash = ([BitConverter]::ToString($lockSha.ComputeHash([Text.Encoding]::UTF8.GetBytes($lockText)))).Replace('-', '').ToLowerInvariant()

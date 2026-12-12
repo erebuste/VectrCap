@@ -1527,6 +1527,32 @@ impl History {
             })
             .transpose()
     }
+    /// Deletes all but the `keep` most recent completed workflows; unfinished
+    /// ones always stay. Returns the removed ids. Older History rows then
+    /// simply show no "what ran" section.
+    pub fn prune_task_workflows(&self, keep: usize) -> Result<Vec<Uuid>, AppError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut removed = vec![];
+        {
+            let mut stmt = tx.prepare("SELECT state FROM task_workflows ORDER BY rowid DESC")?;
+            let mut completed = 0;
+            for state in stmt.query_map([], |r| r.get::<_, String>(0))? {
+                let runner = decode_task_workflow(&state?)?;
+                if runner.complete() {
+                    completed += 1;
+                    if completed > keep {
+                        removed.push(runner.context().id);
+                    }
+                }
+            }
+        }
+        for id in &removed {
+            tx.execute("DELETE FROM task_workflows WHERE id=?1", [id.to_string()])?;
+        }
+        tx.commit()?;
+        Ok(removed)
+    }
     pub fn task_workflows(&self) -> Result<Vec<crate::workflow::runner::TaskRunner>, AppError> {
         let conn = self.lock()?;
         let mut stmt = conn.prepare("SELECT state FROM task_workflows ORDER BY rowid")?;
