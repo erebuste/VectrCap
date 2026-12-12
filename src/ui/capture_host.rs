@@ -69,6 +69,11 @@ impl CaptureHost {
                         // keyboard, or Esc and shortcuts go to the app behind it.
                         // Windows can refuse a new window the foreground, so ask
                         // again while unfocused, a bounded number of times.
+                        if !state.image_local && state.scrolling_review.is_none() {
+                            crate::platform::windows::recording_events::keep_off_taskbar(
+                                "VectrCap capture",
+                            );
+                        }
                         if !state.image_local
                             && state.scrolling_review.is_none()
                             && !ui.ctx().input(|i| i.focused)

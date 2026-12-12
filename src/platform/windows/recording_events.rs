@@ -158,6 +158,34 @@ pub fn never_activate(title: &str) {
     }
 }
 
+/// Keeps our window `title` off the taskbar for good. winit's skip-taskbar
+/// only deletes the tab once; Explorer re-adds it whenever the window is
+/// shown or activated again. A tool window never gets a tab.
+#[allow(unsafe_code)]
+pub fn keep_off_taskbar(title: &str) {
+    let wide: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
+    unsafe {
+        let hwnd = FindWindowW(std::ptr::null(), wide.as_ptr());
+        let mut pid = 0;
+        if hwnd.is_null()
+            || GetWindowThreadProcessId(hwnd, &mut pid) == 0
+            || pid != std::process::id()
+        {
+            return;
+        }
+        let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let wanted = (style | WS_EX_TOOLWINDOW as isize) & !(WS_EX_APPWINDOW as isize);
+        if style != wanted {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, wanted);
+            // The taskbar reads the style when the window is shown.
+            if IsWindowVisible(hwnd) != 0 {
+                ShowWindow(hwnd, SW_HIDE);
+                ShowWindow(hwnd, SW_SHOW);
+            }
+        }
+    }
+}
+
 /// Whole-window opacity for our window `title` (glow windows have no alpha
 /// surface). First call also makes it layered with square corners, as ShareX.
 #[allow(unsafe_code)]
