@@ -268,6 +268,9 @@ pub struct CaptureService<S, C> {
     cancel: CancellationToken,
 }
 /// Compare identities and geometry without changing the frozen hover z-order.
+/// About a third of a second of compositor frames: covers window hide and
+/// flyout close animations without hiding a desktop that never settles.
+const SETTLE_ATTEMPTS: u32 = 20;
 fn same_window_layout(a: &[WindowCandidate], b: &[WindowCandidate]) -> bool {
     let a_set: HashSet<_> = a.iter().collect();
     let b_set: HashSet<_> = b.iter().collect();
@@ -357,32 +360,42 @@ impl<S: CaptureSource, C: Countdown> CaptureService<S, C> {
         bounds.rgba_len()?;
         self.countdown.wait(request.delay_seconds, &self.cancel)?;
         self.check_cancel()?;
-        self.countdown.hide_chrome()?;
-        self.check_cancel()?;
-        if !same_layout(&layout, &self.source.monitors()?) {
-            return Err(AppError::Capture("display layout changed; select again"));
-        }
-        let windows = self.source.windows()?;
-        if target.is_some_and(|t| !windows.contains(&t)) {
-            return Err(AppError::Capture("window target changed; select it again"));
-        }
-        let pixels = if let Some(target) = target {
-            self.source.window(target, request.include_cursor)?
-        } else {
-            self.source
-                .desktop(bounds, &layout, request.include_cursor)?
+        // Hiding our own visible windows (main window, toast) or a closing tray
+        // flyout makes other windows react for a few frames. Recapture until the
+        // inventory holds still across one capture; each hide_chrome waits a frame.
+        let mut attempts = 0;
+        let (windows, pixels, areas) = loop {
+            self.countdown.hide_chrome()?;
+            self.check_cancel()?;
+            if !same_layout(&layout, &self.source.monitors()?) {
+                return Err(AppError::Capture("display layout changed; select again"));
+            }
+            let windows = self.source.windows()?;
+            if target.is_some_and(|t| !windows.contains(&t)) {
+                return Err(AppError::Capture("window target changed; select it again"));
+            }
+            let pixels = if let Some(target) = target {
+                self.source.window(target, request.include_cursor)?
+            } else {
+                self.source
+                    .desktop(bounds, &layout, request.include_cursor)?
+            };
+            self.check_cancel()?;
+            // Read before the freshness check below, so windows that moved invalidate them too.
+            let areas = self.source.hover_areas(&windows);
+            if !same_layout(&layout, &self.source.monitors()?) {
+                return Err(AppError::Capture("display layout changed while capturing"));
+            }
+            if same_window_layout(&windows, &self.source.windows()?) {
+                break (windows, pixels, areas);
+            }
+            attempts += 1;
+            if attempts >= SETTLE_ATTEMPTS {
+                return Err(AppError::Capture(
+                    "window layout changed while capturing; try again",
+                ));
+            }
         };
-        self.check_cancel()?;
-        // Read before the freshness check below, so windows that moved invalidate them too.
-        let areas = self.source.hover_areas(&windows);
-        if !same_layout(&layout, &self.source.monitors()?) {
-            return Err(AppError::Capture("display layout changed while capturing"));
-        }
-        if !same_window_layout(&windows, &self.source.windows()?) {
-            return Err(AppError::Capture(
-                "window layout changed while capturing; try again",
-            ));
-        }
         let mut snapshot = CaptureSnapshot::new(pixels, bounds, layout, windows)?;
         snapshot.hover_areas = areas;
         snapshot.mode = request.mode;

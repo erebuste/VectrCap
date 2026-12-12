@@ -209,6 +209,8 @@ struct ChangingWindowInventory {
     before: Vec<WindowCandidate>,
     after: Vec<WindowCandidate>,
     captured: bool,
+    /// Inventory changes on every capture instead of settling after one.
+    flap: bool,
 }
 impl CaptureSource for ChangingWindowInventory {
     fn monitors(&mut self) -> Result<Vec<MonitorGeometry>, AppError> {
@@ -234,11 +236,11 @@ impl CaptureSource for ChangingWindowInventory {
         monitors: &[MonitorGeometry],
         cursor: bool,
     ) -> Result<Vec<u8>, AppError> {
-        self.captured = true;
+        self.captured = !self.flap || !self.captured;
         self.source.desktop(bounds, monitors, cursor)
     }
     fn window(&mut self, target: WindowCandidate, cursor: bool) -> Result<Vec<u8>, AppError> {
-        self.captured = true;
+        self.captured = !self.flap || !self.captured;
         self.source.window(target, cursor)
     }
 }
@@ -292,6 +294,7 @@ fn capture_ignores_window_reordering_but_rejects_inventory_changes() {
                 before: vec![first, second],
                 after: after.clone(),
                 captured: false,
+                flap: true,
             };
             let mut req = request(mode);
             req.target = Some(first);
@@ -313,6 +316,42 @@ fn capture_ignores_window_reordering_but_rejects_inventory_changes() {
             }
         }
     }
+}
+#[test]
+fn capture_retries_until_window_inventory_settles() {
+    // Hiding a visible app window briefly reshuffles others; one change then
+    // stillness must yield a capture of the settled inventory, not an error.
+    let first = WindowCandidate {
+        id: WindowId::new(1).unwrap(),
+        bounds: rect(),
+    };
+    let second = WindowCandidate {
+        id: WindowId::new(2).unwrap(),
+        bounds: Rect::new(-5, 1, 4, 3).unwrap(),
+    };
+    let events = Rc::new(RefCell::new(vec![]));
+    let source = ChangingWindowInventory {
+        source: Source {
+            events: events.clone(),
+            changed_target: false,
+            layouts: 0,
+            changed_layout: false,
+            pointer: Point { x: 0, y: 1 },
+            window_bounds: rect(),
+        },
+        before: vec![first, second],
+        after: vec![first],
+        captured: false,
+        flap: false,
+    };
+    let clock = Clock {
+        events,
+        cancel: false,
+    };
+    let snapshot = CaptureService::new(source, clock, CancellationToken::new())
+        .snapshot(request(CaptureMode::Region))
+        .expect("a settled inventory must capture");
+    assert_eq!(snapshot.windows(), &[first]);
 }
 #[test]
 fn last_region_uses_fresh_pixels_and_no_old_annotations() {
